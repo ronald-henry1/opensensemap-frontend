@@ -36,6 +36,8 @@ import maplibregl, {
 	type FilterSpecification,
 } from 'maplibre-gl'
 import BoxMarker from '~/components/map/layers/cluster/box-marker'
+import DrawControl from '~/components/map/draw-control'
+import InterpolationPanel from '~/components/map/interpolation-panel'
 
 export async function action({ request }: { request: Request }) {
 	const deviceLimit = 50
@@ -67,7 +69,6 @@ export async function action({ request }: { request: Request }) {
 				m['title'] = sensor.title
 				m['unit'] = sensor.unit
 			})
-
 			measurements.push(measurement)
 		}
 	}
@@ -87,7 +88,6 @@ export async function action({ request }: { request: Request }) {
 		fileName = result.fileName
 		contentType = result.contentType
 	} else {
-		// txt format
 		const result = getTXT(measurements, includeFields)
 		content = result.content
 		fileName = result.fileName
@@ -101,13 +101,11 @@ export async function action({ request }: { request: Request }) {
 }
 
 export async function loader({ context, request }: Route.LoaderArgs) {
-	//* Get filter params
 	let locale = getLocale(context)
 	const url = new URL(request.url)
 	const filterParams = url.search
 	const urlFilterParams = new URLSearchParams(url.search)
 
-	// check if sensors are queried - if not get devices only to reduce load
 	const devices = !urlFilterParams.get('phenomenon')
 		? await getDevices('geojson')
 		: await getDevicesWithSensors()
@@ -118,7 +116,6 @@ export async function loader({ context, request }: Route.LoaderArgs) {
 	var filteredDevices = getFilteredDevices(devices, urlFilterParams)
 
 	const user = await getUser(request)
-	//const phenomena = await getPhenomena();
 
 	if (user) {
 		const profile = await getProfileByUserId(user.id)
@@ -132,7 +129,6 @@ export async function loader({ context, request }: Route.LoaderArgs) {
 			filteredDevices,
 			filterParams,
 			locale: userLocale,
-			//phenomena
 		}
 	}
 	return {
@@ -143,33 +139,208 @@ export async function loader({ context, request }: Route.LoaderArgs) {
 		filteredDevices,
 		message,
 		locale,
-		//phenomena,
 	}
 }
 
-// This is for the live data display. The 21-06-2023 works with the seed Data, for Production take now minus 10 minutes
 let currentDate = new Date('2023-06-21T14:13:11.024Z')
 if (process.env.NODE_ENV === 'production') {
 	currentDate = new Date(Date.now() - 1000 * 600)
 }
 
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+interface InterpolationGrid {
+	type: 'FeatureCollection'
+	features: Array<{
+		type: 'Feature'
+		geometry: { type: 'Point'; coordinates: [number, number] }
+		properties: { value: number }
+	}>
+	meta: { min: number; max: number; phenomenon: string; method: string }
+}
+
+// ─── Helper: value → colour (blue → green → yellow → red) ────────────────────
+
+function valueToColor(value: number, min: number, max: number): string {
+	const ratio = max === min ? 0.5 : (value - min) / (max - min)
+	const r = Math.round(ratio < 0.5 ? ratio * 2 * 255 : 255)
+	const g = Math.round(ratio < 0.5 ? 255 : (1 - ratio) * 2 * 255)
+	const b = Math.round((1 - ratio) * 80)
+	return `rgb(${r},${g},${b})`
+}
+
 export default function Explore() {
-	// data from our loader
 	const { devices, filteredDevices } = useLoaderData<typeof loader>()
 	const mapRef = useRef<MapRef | null>(null)
 	const navigate = useNavigate()
-	// const [showSearch, setShowSearch] = useState<boolean>(false);
 	const [selectedPheno, setSelectedPheno] = useState<any | undefined>(undefined)
 	const [searchParams] = useSearchParams()
-	const [filteredData, setFilteredData] = useState<
-		GeoJSON.FeatureCollection<Point, any>
-	>({
+	const [filteredData, setFilteredData] = useState<GeoJSON.FeatureCollection<Point, any>>({
 		type: 'FeatureCollection',
 		features: [],
 	})
-	const [hoveredFeatureId, setHoveredFeatureId] = useState<
-		string | number | null
-	>(null)
+	const [drawingActive, setDrawingActive] = useState(false)
+	const [drawnPolygon, setDrawnPolygon] = useState<GeoJSON.Feature | null>(null)
+	const [showPanel, setShowPanel] = useState(false)
+	const [hoveredFeatureId, setHoveredFeatureId] = useState<string | number | null>(null)
+	const [isListening, setIsListening] = useState(false)
+
+	// ─── Interpolation state ───────────────────────────────────────────────────
+	const [interpolationGrid, setInterpolationGrid] = useState<InterpolationGrid | null>(null)
+	const [interpolationLoading, setInterpolationLoading] = useState(false)
+	const [interpolationError, setInterpolationError] = useState<string | null>(null)
+
+	const handleDrawClick = () => {
+		setDrawingActive(!drawingActive)
+		if (drawingActive) {
+			setShowPanel(false)
+			setDrawnPolygon(null)
+			setInterpolationGrid(null)
+			setInterpolationError(null)
+		}
+	}
+
+	// ─── Run interpolation ─────────────────────────────────────────────────────
+	const handleRunInterpolation = useCallback(
+		async (params: {
+			polygon: GeoJSON.Feature
+			phenomenon: string
+			fromDate: string
+			toDate: string
+			method: 'idw' | 'kriging'
+		}) => {
+			setInterpolationLoading(true)
+			setInterpolationError(null)
+			setInterpolationGrid(null)
+
+			try {
+				const res = await fetch('/api/interpolation', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(params),
+				})
+
+				if (!res.ok) {
+					const err = await res.json().catch(() => ({ error: 'Unknown error' }))
+					throw new Error(err.error ?? `HTTP ${res.status}`)
+				}
+
+				const grid = (await res.json()) as InterpolationGrid
+				setInterpolationGrid(grid)
+
+				// Fly map to polygon bounds
+				if (params.polygon.geometry.type === 'Polygon') {
+					const coords = params.polygon.geometry.coordinates[0]
+					const lngs = coords.map((c) => c[0])
+					const lats = coords.map((c) => c[1])
+					mapRef.current?.fitBounds(
+						[
+							[Math.min(...lngs), Math.min(...lats)],
+							[Math.max(...lngs), Math.max(...lats)],
+						],
+						{ padding: 60, duration: 800 },
+					)
+				}
+			} catch (e: any) {
+				setInterpolationError(e.message ?? 'Interpolation failed')
+			} finally {
+				setInterpolationLoading(false)
+			}
+		},
+		[],
+	)
+
+	// ─── Build heatmap GeoJSON from grid ──────────────────────────────────────
+	const heatmapGeoJSON = useMemo<GeoJSON.FeatureCollection<Point> | null>(() => {
+		if (!interpolationGrid) return null
+		return {
+			type: 'FeatureCollection',
+			features: interpolationGrid.features.map((f) => ({
+				type: 'Feature',
+				geometry: f.geometry,
+				properties: {
+					value: f.properties.value,
+					// normalised 0–1 for MapLibre interpolation expressions
+					norm:
+						interpolationGrid.meta.max === interpolationGrid.meta.min
+							? 0.5
+							: (f.properties.value - interpolationGrid.meta.min) /
+								(interpolationGrid.meta.max - interpolationGrid.meta.min),
+				},
+			})),
+		}
+	}, [interpolationGrid])
+
+	const handleVoiceSearch = () => {
+		const SpeechRecognition =
+			(window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+
+		if (!SpeechRecognition) {
+			alert('Voice search not supported in this browser. Please use Chrome or Edge.')
+			return
+		}
+
+		const recognition = new SpeechRecognition()
+		recognition.lang = 'en-US'
+		recognition.continuous = false
+		recognition.interimResults = false
+
+		recognition.onstart = () => setIsListening(true)
+		recognition.onend = () => setIsListening(false)
+		recognition.onerror = (e: any) => {
+			setIsListening(false)
+			alert('Voice error: ' + e.error)
+		}
+
+		recognition.onresult = async (event: any) => {
+			const transcript = event.results[0][0].transcript
+			const cleanTranscript = transcript.replace(/[.!?,]$/g, '').trim()
+			const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+				cleanTranscript,
+			)}&format=json&limit=1`
+
+			try {
+				const res = await fetch(url, { headers: { 'Accept-Language': 'en' } })
+				const data = await res.json()
+
+				if (data && data.length > 0) {
+					const lng = parseFloat(data[0].lon)
+					const lat = parseFloat(data[0].lat)
+					const placeName = data[0].display_name
+
+					mapRef.current?.flyTo({ center: [lng, lat], zoom: 11, duration: 2000 })
+
+					const offset = 0.05
+					const polygon: GeoJSON.Feature = {
+						type: 'Feature',
+						properties: { name: placeName },
+						geometry: {
+							type: 'Polygon',
+							coordinates: [
+								[
+									[lng - offset, lat - offset],
+									[lng + offset, lat - offset],
+									[lng + offset, lat + offset],
+									[lng - offset, lat + offset],
+									[lng - offset, lat - offset],
+								],
+							],
+						},
+					}
+
+					setDrawnPolygon(polygon)
+					setShowPanel(true)
+					alert(`Found: ${placeName}\nDrawing area around it...`)
+				} else {
+					alert(`Could not find location: "${cleanTranscript}"`)
+				}
+			} catch (err) {
+				alert('Error searching for location: ' + err)
+			}
+		}
+
+		recognition.start()
+	}
 
 	const deviceNamePopup = useMemo(
 		() =>
@@ -182,62 +353,6 @@ export default function Explore() {
 			}),
 		[],
 	)
-
-	//listen to search params change
-	// useEffect(() => {
-	//   //filters devices for pheno
-	//   if (searchParams.has("mapPheno") && searchParams.get("mapPheno") != "all") {
-	//     let sensorsFiltered: any = [];
-	//     let currentParam = searchParams.get("mapPheno");
-	//     //check if pheno exists in sensor-wiki data
-	//     let pheno = data.phenomena.filter(
-	//       (pheno: any) => pheno.slug == currentParam?.toString(),
-	//     );
-	//     if (pheno[0]) {
-	//       setSelectedPheno(pheno[0]);
-	//       data.devices.features.forEach((device: any) => {
-	//         device.properties.sensors.forEach((sensor: Sensor) => {
-	//           if (
-	//             sensor.sensorWikiPhenomenon == currentParam &&
-	//             sensor.lastMeasurement
-	//           ) {
-	//             const lastMeasurementDate = new Date(
-	//               //@ts-ignore
-	//               sensor.lastMeasurement.createdAt,
-	//             );
-	//             //take only measurements in the last 10mins
-	//             //@ts-ignore
-	//             if (currentDate < lastMeasurementDate) {
-	//               sensorsFiltered.push({
-	//                 ...device,
-	//                 properties: {
-	//                   ...device.properties,
-	//                   sensor: {
-	//                     ...sensor,
-	//                     lastMeasurement: {
-	//                       //@ts-ignore
-	//                       value: parseFloat(sensor.lastMeasurement.value),
-	//                       //@ts-ignore
-	//                       createdAt: sensor.lastMeasurement.createdAt,
-	//                     },
-	//                   },
-	//                 },
-	//               });
-	//             }
-	//           }
-	//         });
-	//         return false;
-	//       });
-	//       setFilteredData({
-	//         type: "FeatureCollection",
-	//         features: sensorsFiltered,
-	//       });
-	//     }
-	//   } else {
-	//     setSelectedPheno(undefined);
-	//   }
-	//   // eslint-disable-next-line react-hooks/exhaustive-deps
-	// }, [searchParams]);
 
 	function calculateLabelPositions(length: number): string[] {
 		const positions: string[] = []
@@ -256,7 +371,6 @@ export default function Explore() {
 		const numbers = values.filter((v: number | string) => typeof v === 'number')
 		const colors = values.filter((v: number | string) => typeof v === 'string')
 		const positions = calculateLabelPositions(numbers.length)
-
 		const legend: LegendValue[] = []
 		const length = numbers.length
 		for (let i = 0; i < length; i++) {
@@ -270,36 +384,12 @@ export default function Explore() {
 		return legend
 	}
 
-	// // /**
-	// //  * Focus the search input when the search overlay is displayed
-	// //  */
-	// // const focusSearchInput = () => {
-	// //   searchRef.current?.focus();
-	// // };
-
-	// /**
-	//  * Display the search overlay when the ctrl + k key combination is pressed
-	//  */
-	// useHotkeys([
-	//   [
-	//     "ctrl+K",
-	//     () => {
-	//       setShowSearch(!showSearch);
-	//       setTimeout(() => {
-	//         focusSearchInput();
-	//       }, 100);
-	//     },
-	//   ],
-	// ]);
-
 	const onMapClick = async (e: MapLayerMouseEvent) => {
+		if (drawingActive) return
 		if (e.features && e.features.length > 0) {
 			const feature = e.features[0]
 			const map = e.target
-			const coordinates = (feature.geometry as Point).coordinates as [
-				number,
-				number,
-			]
+			const coordinates = (feature.geometry as Point).coordinates as [number, number]
 
 			if (
 				feature.layer?.id === 'phenomenon-layer' ||
@@ -312,27 +402,21 @@ export default function Explore() {
 					speed: 1.6,
 					essential: true,
 				})
-				void navigate(
-					`/explore/${feature.properties?.id}?${searchParams.toString()}`,
-				)
+				void navigate(`/explore/${feature.properties?.id}?${searchParams.toString()}`)
 			}
 
 			if (feature.layer?.id === 'devices-clusters-layer') {
 				const zoom = await (
 					map.getSource(feature.source) as maplibregl.GeoJSONSource
 				).getClusterExpansionZoom(feature.properties?.cluster_id)
-				map.easeTo({
-					center: coordinates,
-					zoom: zoom,
-					duration: 200,
-					essential: true,
-				})
+				map.easeTo({ center: coordinates, zoom: zoom, duration: 200, essential: true })
 			}
 		}
 	}
 
 	const handleMouseMove = useCallback(
 		(e: MapLayerMouseEvent) => {
+			if (drawingActive) return
 			if (e.features && e.features.length > 0) {
 				e.target.getCanvas().style.cursor = 'pointer'
 				const feature = e.features[0]
@@ -352,9 +436,6 @@ export default function Explore() {
 					{ hover: true },
 				)
 				const coordinates = (feature.geometry as Point).coordinates.slice()
-				// Ensure that if the map is zoomed out such that multiple
-				// copies of the feature are visible, the popup appears
-				// over the copy being pointed to.
 				while (Math.abs(e.lngLat.lng - coordinates[0]) > 180) {
 					coordinates[0] += e.lngLat.lng > coordinates[0] ? 360 : -360
 				}
@@ -366,7 +447,7 @@ export default function Explore() {
 				e.target.getCanvas().style.cursor = ''
 			}
 		},
-		[hoveredFeatureId],
+		[hoveredFeatureId, drawingActive],
 	)
 
 	const handleMouseLeave = useCallback(
@@ -383,7 +464,6 @@ export default function Explore() {
 		[hoveredFeatureId],
 	)
 
-	//* fly to device location when url inludes deviceId
 	const { deviceId } = useParams()
 	var deviceLoc: any
 	let selectedDevice: any
@@ -391,32 +471,18 @@ export default function Explore() {
 		selectedDevice = (devices as any).features.find(
 			(device: any) => device.properties.id === deviceId,
 		)
-		deviceLoc = [
-			selectedDevice?.properties.latitude,
-			selectedDevice?.properties.longitude,
-		]
+		deviceLoc = [selectedDevice?.properties.latitude, selectedDevice?.properties.longitude]
 	}
 
 	const selectedDeviceId = selectedDevice?.properties.id
 
 	const deviceLayerFilter: FilterSpecification = selectedDeviceId
-		? [
-				'all',
-				['!', ['has', 'point_count']],
-				['!=', ['get', 'id'], selectedDeviceId],
-			]
+		? ['all', ['!', ['has', 'point_count']], ['!=', ['get', 'id'], selectedDeviceId]]
 		: ['!', ['has', 'point_count']]
 
-	const buildLayerFromPheno = () => {
-		//TODO: ADD VALUES TO DEFAULTLAYER FROM selectedPheno.ROV or min/max from values.
-		return defaultLayer
-	}
+	const buildLayerFromPheno = () => defaultLayer
 
-	const loadImageIfNotExists = async (
-		map: MapInstance,
-		id: string,
-		url: string,
-	) => {
+	const loadImageIfNotExists = async (map: MapInstance, id: string, url: string) => {
 		if (!map.getImage(id)) {
 			const imgResponse = await map.loadImage(url)
 			map.addImage(id, imgResponse.data)
@@ -426,49 +492,115 @@ export default function Explore() {
 	const handleMapLoad = async (e: MapLibreEvent) => {
 		const map = e.target
 		await Promise.allSettled([
-			loadImageIfNotExists(
-				map,
-				'osem-device-active',
-				'/img/device_marker_active.png',
-			),
-			loadImageIfNotExists(
-				map,
-				'osem-device-inactive',
-				'/img/device_marker_inactive.png',
-			),
-			loadImageIfNotExists(
-				map,
-				'osem-device-old',
-				'/img/device_marker_old.png',
-			),
-			loadImageIfNotExists(
-				map,
-				'osem-mobile-active',
-				'/img/mobile_marker_active.png',
-			),
-			loadImageIfNotExists(
-				map,
-				'osem-mobile-inactive',
-				'/img/mobile_marker_inactive.png',
-			),
-			loadImageIfNotExists(
-				map,
-				'osem-mobile-old',
-				'/img/mobile_marker_old.png',
-			),
+			loadImageIfNotExists(map, 'osem-device-active', '/img/device_marker_active.png'),
+			loadImageIfNotExists(map, 'osem-device-inactive', '/img/device_marker_inactive.png'),
+			loadImageIfNotExists(map, 'osem-device-old', '/img/device_marker_old.png'),
+			loadImageIfNotExists(map, 'osem-mobile-active', '/img/mobile_marker_active.png'),
+			loadImageIfNotExists(map, 'osem-mobile-inactive', '/img/mobile_marker_inactive.png'),
+			loadImageIfNotExists(map, 'osem-mobile-old', '/img/mobile_marker_old.png'),
 		])
 	}
+
+	// ─── Interpolation legend values ──────────────────────────────────────────
+	const interpolationLegend = useMemo(() => {
+		if (!interpolationGrid) return null
+		const { min, max } = interpolationGrid.meta
+		const steps = 5
+		return Array.from({ length: steps }, (_, i) => {
+			const value = min + (i / (steps - 1)) * (max - min)
+			return { value: Math.round(value * 10) / 10, color: valueToColor(value, min, max) }
+		})
+	}, [interpolationGrid])
 
 	return (
 		<div className="h-full w-full">
 			<MapProvider>
-				<Header devices={devices} />
+				<Header
+					devices={devices}
+					drawingActive={drawingActive}
+					onDrawClick={handleDrawClick}
+					onVoiceClick={handleVoiceSearch}
+					isListening={isListening}
+				/>
 
 				{selectedPheno && (
-					<Legend
-						title={selectedPheno.label.item[0].text}
-						values={legendLabels()}
-					/>
+					<Legend title={selectedPheno.label.item[0].text} values={legendLabels()} />
+				)}
+
+				{/* ── Interpolation colour legend ── */}
+				{interpolationGrid && interpolationLegend && (
+					<div
+						style={{
+							position: 'absolute',
+							bottom: 40,
+							left: 16,
+							zIndex: 20,
+							background: 'rgba(255,255,255,0.92)',
+							borderRadius: 10,
+							padding: '10px 14px',
+							boxShadow: '0 2px 8px rgba(0,0,0,0.18)',
+							minWidth: 160,
+						}}
+					>
+						<div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
+							{interpolationGrid.meta.phenomenon} ({interpolationGrid.meta.method.toUpperCase()})
+						</div>
+						{[...interpolationLegend].reverse().map((item, i) => (
+							<div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 3 }}>
+								<div
+									style={{
+										width: 18,
+										height: 18,
+										borderRadius: 3,
+										background: item.color,
+										flexShrink: 0,
+									}}
+								/>
+								<span style={{ fontSize: 12 }}>{item.value} °C</span>
+							</div>
+						))}
+					</div>
+				)}
+
+				{/* ── Loading / error overlay ── */}
+				{interpolationLoading && (
+					<div
+						style={{
+							position: 'absolute',
+							top: '50%',
+							left: '50%',
+							transform: 'translate(-50%, -50%)',
+							zIndex: 30,
+							background: 'rgba(255,255,255,0.95)',
+							borderRadius: 12,
+							padding: '18px 28px',
+							boxShadow: '0 4px 16px rgba(0,0,0,0.2)',
+							fontSize: 15,
+							fontWeight: 500,
+						}}
+					>
+						⏳ Running interpolation…
+					</div>
+				)}
+
+				{interpolationError && (
+					<div
+						style={{
+							position: 'absolute',
+							top: 80,
+							left: '50%',
+							transform: 'translateX(-50%)',
+							zIndex: 30,
+							background: '#fee2e2',
+							border: '1px solid #f87171',
+							borderRadius: 8,
+							padding: '10px 18px',
+							fontSize: 13,
+							color: '#b91c1c',
+						}}
+					>
+						⚠️ {interpolationError}
+					</div>
 				)}
 
 				<Map
@@ -495,16 +627,10 @@ export default function Explore() {
 							data={filteredDevices as FeatureCollection<Point, Device>}
 							promoteId="id"
 							cluster={true}
-							clusterRadius={64} // 1/8 of a tile
+							clusterRadius={64}
 							clusterProperties={{
-								active: [
-									'+',
-									['case', ['==', ['get', 'status'], 'active'], 1, 0],
-								],
-								inactive: [
-									'+',
-									['case', ['==', ['get', 'status'], 'inactive'], 1, 0],
-								],
+								active: ['+', ['case', ['==', ['get', 'status'], 'active'], 1, 0]],
+								inactive: ['+', ['case', ['==', ['get', 'status'], 'inactive'], 1, 0]],
 								old: ['+', ['case', ['==', ['get', 'status'], 'old'], 1, 0]],
 							}}
 							clusterMinPoints={5}
@@ -551,9 +677,7 @@ export default function Explore() {
 										10,
 									],
 								}}
-								paint={{
-									'text-color': '#000',
-								}}
+								paint={{ 'text-color': '#000' }}
 							/>
 							<Layer
 								type="symbol"
@@ -606,10 +730,7 @@ export default function Explore() {
 							data={filteredData as FeatureCollection<Point, Device>}
 							cluster={false}
 						>
-							<Layer
-								{...(phenomenonLayers[selectedPheno.slug] ??
-									buildLayerFromPheno())}
-							/>
+							<Layer {...(phenomenonLayers[selectedPheno.slug] ?? buildLayerFromPheno())} />
 						</Source>
 					)}
 
@@ -619,6 +740,96 @@ export default function Explore() {
 							longitude={selectedDevice.geometry.coordinates[0]}
 							latitude={selectedDevice.geometry.coordinates[1]}
 							device={selectedDevice.properties as Device}
+						/>
+					)}
+
+					{drawingActive && (
+						<DrawControl
+							onPolygonComplete={(polygon) => {
+								setDrawnPolygon(polygon)
+								setShowPanel(true)
+							}}
+							onPolygonDelete={() => {
+								setDrawnPolygon(null)
+								setShowPanel(false)
+								setInterpolationGrid(null)
+							}}
+						/>
+					)}
+
+					{drawnPolygon && !drawingActive && (
+						<Source id="voice-polygon" type="geojson" data={drawnPolygon as any}>
+							<Layer
+								id="voice-polygon-fill"
+								type="fill"
+								paint={{ 'fill-color': '#4EAF47', 'fill-opacity': 0.2 }}
+							/>
+							<Layer
+								id="voice-polygon-line"
+								type="line"
+								paint={{ 'line-color': '#4EAF47', 'line-width': 2 }}
+							/>
+						</Source>
+					)}
+
+					{/* ── Interpolation heatmap layer ── */}
+					{heatmapGeoJSON && (
+						<Source id="interpolation-grid" type="geojson" data={heatmapGeoJSON}>
+							<Layer
+								id="interpolation-heatmap"
+								type="heatmap"
+								paint={{
+									'heatmap-weight': ['get', 'norm'],
+									'heatmap-intensity': 1.5,
+									'heatmap-radius': 30,
+									'heatmap-opacity': 0.75,
+									'heatmap-color': [
+										'interpolate',
+										['linear'],
+										['heatmap-density'],
+										0, 'rgba(0,0,255,0)',
+										0.2, 'rgb(0,100,255)',
+										0.4, 'rgb(0,220,100)',
+										0.6, 'rgb(255,220,0)',
+										0.8, 'rgb(255,120,0)',
+										1, 'rgb(220,0,0)',
+									],
+								}}
+							/>
+							{/* Dot layer so individual sensor points are visible on zoom */}
+							<Layer
+								id="interpolation-points"
+								type="circle"
+								paint={{
+									'circle-radius': 4,
+									'circle-color': [
+										'interpolate',
+										['linear'],
+										['get', 'norm'],
+										0, 'rgb(0,100,255)',
+										0.5, 'rgb(0,220,100)',
+										1, 'rgb(220,0,0)',
+									],
+									'circle-stroke-width': 1,
+									'circle-stroke-color': '#fff',
+									'circle-opacity': 0.9,
+								}}
+							/>
+						</Source>
+					)}
+
+					{showPanel && (
+						<InterpolationPanel
+							polygon={drawnPolygon}
+							onClose={() => {
+								setShowPanel(false)
+								setDrawingActive(false)
+								setDrawnPolygon(null)
+								setInterpolationGrid(null)
+								setInterpolationError(null)
+							}}
+							onRunInterpolation={handleRunInterpolation}
+							isLoading={interpolationLoading}
 						/>
 					)}
 

@@ -21,9 +21,9 @@ export default function NavBar(props: NavBarProps) {
 	const [open, setOpen] = useState(false)
 	const inputRef = useRef<HTMLInputElement>(null)
 	const [searchString, setSearchString] = useState('')
+	const [showEasterEgg, setShowEasterEgg] = useState(false)
 
 	const { osem: mapRef } = useMap()
-
 	const { t } = useTranslation('search')
 
 	useEffect(() => {
@@ -62,6 +62,27 @@ export default function NavBar(props: NavBarProps) {
 
 	return (
 		<div className="pointer-events-auto relative w-full md:w-1/2">
+
+			{/* Easter egg - In memory of Madalitso Ntila */}
+			{showEasterEgg && (
+				<div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black bg-opacity-90">
+					<div className="text-center space-y-6 px-8">
+						<div className="text-white text-5xl">✦</div>
+						<h1 className="text-white text-3xl font-light tracking-widest">
+							Madalitso Ntila
+						</h1>
+						<div className="w-16 h-px bg-white mx-auto opacity-40"></div>
+						<p className="text-gray-300 text-base font-light leading-relaxed italic max-w-md">
+							"Dear Madalitso, words fall short of what my heart holds.
+							I am lost without you, but I carry you with me in everything
+							I do — including this. I will keep going, until the day we meet again."
+						</p>
+						<div className="w-16 h-px bg-white mx-auto opacity-40"></div>
+						<p className="text-gray-500 text-sm tracking-widest">— Ronald Ntila</p>
+					</div>
+				</div>
+			)}
+
 			<div className="absolute top-0 left-0 flex w-full flex-col gap-2">
 				<div className="w-full rounded-2xl border border-gray-100 bg-white px-2 py-2 shadow-xl md:px-4 dark:bg-zinc-800 dark:text-zinc-200 dark:opacity-90 dark:ring-white dark:backdrop-blur-xs">
 					<div className="flex w-full items-center gap-2 px-2 text-black md:gap-4 dark:text-zinc-200">
@@ -70,7 +91,13 @@ export default function NavBar(props: NavBarProps) {
 							ref={inputRef}
 							placeholder={t('placeholder') || undefined}
 							onFocus={() => setOpen(true)}
-							onChange={(e) => setSearchString(e.target.value)}
+							onChange={(e) => {
+								setSearchString(e.target.value)
+								if (e.target.value.toLowerCase() === 'madalitso') {
+									setShowEasterEgg(true)
+									setTimeout(() => setShowEasterEgg(false), 8000)
+								}
+							}}
 							className="h-fit w-full flex-1 border-none bg-white focus:border-none focus:ring-0 focus:outline-hidden dark:bg-zinc-800 dark:text-zinc-200"
 							value={searchString}
 						/>
