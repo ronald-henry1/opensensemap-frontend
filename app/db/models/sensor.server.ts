@@ -212,7 +212,7 @@ export function deleteSensor(id: Sensor['id']) {
  * Find matching devices+their sensors based on phenomenon or grouptag and device-level filters.
  * Returns sensorsMap (sensorId -> augmented sensor metadata) and sensorIds array.
  */
-export async function findMatchingSensors(params: BoxesDataQueryParams) {
+export async function findMatchingSensors(params: BoxesDataQueryParams, bbox?: [number, number, number, number]) {
 	const { boxid, exposure, phenomenon, grouptag } = params
 
 	// Build device-level conditions
@@ -225,12 +225,17 @@ export async function findMatchingSensors(params: BoxesDataQueryParams) {
 	if (boxid) {
 		deviceConditions.push(inArray(device.id, boxid))
 	}
+	
+	if (bbox) {
+		const [minLng, minLat, maxLng, maxLat] = bbox
+		deviceConditions.push(sql`${device.longitude} BETWEEN ${minLng} AND ${maxLng}`)
+		deviceConditions.push(sql`${device.latitude}  BETWEEN ${minLat} AND ${maxLat}`)
+	}
 
 	if (exposure) {
 		deviceConditions.push(inArray(device.exposure, exposure))
 	}
 
-	// Build sensor-level conditions
 	const sensorConditions = []
 
 	if (phenomenon) {

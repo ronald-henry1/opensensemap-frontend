@@ -9,6 +9,8 @@ interface InterpolationPanelProps {
     fromDate: string
     toDate: string
     method: 'idw' | 'kriging'
+    hourFrom: number
+    hourTo: number
   }) => void
 }
 
@@ -20,13 +22,17 @@ export default function InterpolationPanel({
   const [phenomenon, setPhenomenon] = useState('')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
-  const [useKriging, setUseKriging] = useState(false)
+  const [hourFrom, setHourFrom] = useState(0)
+  const [hourTo, setHourTo] = useState(24)
+  const [method, setMethod] = useState<'idw' | 'kriging'>('idw')
   const [phenomena, setPhenomena] = useState<{ title: string; count: number }[]>([])
   const [deviceCount, setDeviceCount] = useState<number | null>(null)
   const [loading, setLoading] = useState(false)
   const [showKrigingInfo, setShowKrigingInfo] = useState(false)
   const [showIdwInfo, setShowIdwInfo] = useState(false)
   const [showPhenomenaChart, setShowPhenomenaChart] = useState(false)
+
+  const today = new Date().toISOString().slice(0, 10)
 
   useEffect(() => {
     if (!polygon) return
@@ -52,7 +58,7 @@ export default function InterpolationPanel({
 
   const handleRun = () => {
     if (!fromDate || !toDate) {
-      alert('Please select a time range')
+      alert('Please select a date range')
       return
     }
     if (!phenomenon) {
@@ -64,11 +70,14 @@ export default function InterpolationPanel({
       phenomenon,
       fromDate,
       toDate,
-      method: useKriging ? 'kriging' : 'idw',
+      method,
+      hourFrom,
+      hourTo,
     })
   }
 
   const maxCount = phenomena.length > 0 ? phenomena[0].count : 1
+  const pad = (h: number) => String(h).padStart(2, '0')
 
   return (
     <div
@@ -162,8 +171,9 @@ export default function InterpolationPanel({
         <div>
           <label className="block text-sm font-medium text-gray-700 mb-1">From</label>
           <input
-            type="datetime-local"
+            type="date"
             value={fromDate}
+            max={today}
             onChange={(e) => setFromDate(e.target.value)}
             className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
           />
@@ -172,26 +182,54 @@ export default function InterpolationPanel({
         <div>
           <label className="block text-sm font-medium text-gray-700 mb-1">To</label>
           <input
-            type="datetime-local"
+            type="date"
             value={toDate}
+            max={today}
             onChange={(e) => setToDate(e.target.value)}
             className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
           />
         </div>
 
-        <div className="p-3 bg-gray-50 rounded-lg">
-          <div className="flex items-center gap-3">
-            <input
-              type="checkbox"
-              id="useKriging"
-              checked={useKriging}
-              onChange={(e) => setUseKriging(e.target.checked)}
-              className="w-4 h-4 accent-green-600"
-            />
-            <label htmlFor="useKriging" className="text-sm font-medium text-gray-700 cursor-pointer">
-              Use Kriging instead of IDW
-            </label>
+        {/* ── Tageszeit-Filter ── */}
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <label className="block text-sm font-medium text-gray-700">Time of day</label>
+            <span className="text-xs font-medium text-gray-600">
+              {pad(hourFrom)}:00 – {pad(hourTo)}:00
+            </span>
           </div>
+          <input
+            type="range"
+            min={0}
+            max={24}
+            value={hourFrom}
+            onChange={(e) => setHourFrom(Math.min(Number(e.target.value), hourTo - 1))}
+            className="w-full accent-green-600"
+          />
+          <input
+            type="range"
+            min={0}
+            max={24}
+            value={hourTo}
+            onChange={(e) => setHourTo(Math.max(Number(e.target.value), hourFrom + 1))}
+            className="w-full accent-green-600"
+          />
+          <p className="text-xs text-gray-400 mt-1">
+            Only measurements within this daily window are used (00–24 = whole day).
+          </p>
+        </div>
+
+        {/* ── Methode wählen (Dropdown statt Checkbox) ── */}
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-1">Method</label>
+          <select
+            value={method}
+            onChange={(e) => setMethod(e.target.value as 'idw' | 'kriging')}
+            className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
+          >
+            <option value="idw">IDW (Inverse Distance Weighting)</option>
+            <option value="kriging">Kriging (Ordinary)</option>
+          </select>
 
           <div className="mt-2">
             <button
@@ -204,8 +242,8 @@ export default function InterpolationPanel({
               <div className="mt-1 text-xs text-gray-600 bg-blue-50 p-2 rounded">
                 <strong>IDW (Inverse Distance Weighting)</strong> estimates
                 values at unknown locations by averaging nearby sensor
-                readings — closer sensors have more influence. It is fast
-                and simple but does not show how confident the estimate is.
+                readings — closer sensors have more influence. Fast and
+                simple, but does not model spatial structure.
               </div>
             )}
           </div>
@@ -219,11 +257,10 @@ export default function InterpolationPanel({
             </button>
             {showKrigingInfo && (
               <div className="mt-1 text-xs text-gray-600 bg-green-50 p-2 rounded">
-                <strong>Kriging</strong> is a smarter interpolation method
-                used by scientists. It models spatial patterns between
-                sensors and produces both a predicted value and an
-                uncertainty estimate — so you know which areas are reliable
-                and which are not.
+                <strong>Kriging</strong> fits a spatial model (variogram) to
+                the sensor readings before interpolating, so it accounts for
+                how values correlate over distance. Usually smoother and more
+                statistically grounded than IDW, but heavier to compute.
               </div>
             )}
           </div>

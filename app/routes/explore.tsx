@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
-import { type FeatureCollection, type Point } from 'geojson'
+import { type FeatureCollection, type Point, type Polygon } from 'geojson'
 import { useState, useRef, useCallback, useMemo } from 'react'
 import {
 	type MapRef,
@@ -38,6 +38,8 @@ import maplibregl, {
 import BoxMarker from '~/components/map/layers/cluster/box-marker'
 import DrawControl from '~/components/map/draw-control'
 import InterpolationPanel from '~/components/map/interpolation-panel'
+import booleanPointInPolygon from '@turf/boolean-point-in-polygon'
+import centroid from '@turf/centroid'
 
 export async function action({ request }: { request: Request }) {
 	const deviceLimit = 50
@@ -149,17 +151,13 @@ if (process.env.NODE_ENV === 'production') {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-interface InterpolationGrid {
-	type: 'FeatureCollection'
-	features: Array<{
-		type: 'Feature'
-		geometry: { type: 'Point'; coordinates: [number, number] }
-		properties: { value: number }
-	}>
-	meta: { min: number; max: number; phenomenon: string; method: string }
+interface IdwResult {
+	breaks: number[]
+	feature_collection: GeoJSON.FeatureCollection<GeoJSON.Polygon, { idwValues: number[] }>
+	time_steps: string[]
 }
 
-// ─── Helper: value → colour (blue → green → yellow → red) ────────────────────
+// ─── Helper: value → colour (continuous, green → yellow → red) ───────────────
 
 function valueToColor(value: number, min: number, max: number): string {
 	const ratio = max === min ? 0.5 : (value - min) / (max - min)
@@ -186,16 +184,18 @@ export default function Explore() {
 	const [isListening, setIsListening] = useState(false)
 
 	// ─── Interpolation state ───────────────────────────────────────────────────
-	const [interpolationGrid, setInterpolationGrid] = useState<InterpolationGrid | null>(null)
+	const [interpolationResult, setInterpolationResult] = useState<IdwResult | null>(null)
+	const [interpolationMeta, setInterpolationMeta] = useState<{ phenomenon: string; method: string } | null>(null)
 	const [interpolationLoading, setInterpolationLoading] = useState(false)
 	const [interpolationError, setInterpolationError] = useState<string | null>(null)
+	const selectedStep = 0 // später: useState für Zeitschritt-Slider
 
 	const handleDrawClick = () => {
 		setDrawingActive(!drawingActive)
 		if (drawingActive) {
 			setShowPanel(false)
 			setDrawnPolygon(null)
-			setInterpolationGrid(null)
+			setInterpolationResult(null)
 			setInterpolationError(null)
 		}
 	}
@@ -208,39 +208,59 @@ export default function Explore() {
 			fromDate: string
 			toDate: string
 			method: 'idw' | 'kriging'
+			hourFrom: number
+			hourTo: number
 		}) => {
 			setInterpolationLoading(true)
 			setInterpolationError(null)
-			setInterpolationGrid(null)
+			setInterpolationResult(null)
 
 			try {
-				const res = await fetch('/api/interpolation', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify(params),
+				// bbox aus dem Polygon
+				const ring = (params.polygon.geometry as GeoJSON.Polygon).coordinates[0]
+				const lngs = ring.map((c) => c[0])
+				const lats = ring.map((c) => c[1])
+				const minLng = Math.min(...lngs)
+				const minLat = Math.min(...lats)
+				const maxLng = Math.max(...lngs)
+				const maxLat = Math.max(...lats)
+
+				
+				const fromIso = new Date(params.fromDate).toISOString()
+				const toPlusDay = new Date(new Date(params.toDate).getTime() + 24 * 60 * 60 * 1000)
+				const now = new Date()
+				const toIso = (toPlusDay > now ? now : toPlusDay).toISOString()
+
+				const qs = new URLSearchParams({
+					phenomenon: params.phenomenon,
+					bbox: [minLng, minLat, maxLng, maxLat].join(','),
+					fromDate: fromIso,
+					toDate: toIso,
+					cellWidth: '0.05',
+					hourFrom: String(params.hourFrom),
+					hourTo: String(params.hourTo),
 				})
+
+				const path = params.method === 'kriging' ? 'kriging' : 'idw'
+				const res = await fetch(`/api/statistics/${path}?${qs.toString()}`)
 
 				if (!res.ok) {
 					const err = await res.json().catch(() => ({ error: 'Unknown error' }))
-					throw new Error(err.error ?? `HTTP ${res.status}`)
+					throw new Error(err.error ?? err.message ?? `HTTP ${res.status}`)
 				}
 
-				const grid = (await res.json()) as InterpolationGrid
-				setInterpolationGrid(grid)
+				const json = await res.json()
+				setInterpolationResult(json.data as IdwResult)
+				setInterpolationMeta({ phenomenon: params.phenomenon, method: params.method })
 
-				// Fly map to polygon bounds
-				if (params.polygon.geometry.type === 'Polygon') {
-					const coords = params.polygon.geometry.coordinates[0]
-					const lngs = coords.map((c) => c[0])
-					const lats = coords.map((c) => c[1])
-					mapRef.current?.fitBounds(
-						[
-							[Math.min(...lngs), Math.min(...lats)],
-							[Math.max(...lngs), Math.max(...lats)],
-						],
-						{ padding: 60, duration: 800 },
-					)
-				}
+				// Karte auf die Polygon-Grenzen zoomen
+				mapRef.current?.fitBounds(
+					[
+						[minLng, minLat],
+						[maxLng, maxLat],
+					],
+					{ padding: 60, duration: 800 },
+				)
 			} catch (e: any) {
 				setInterpolationError(e.message ?? 'Interpolation failed')
 			} finally {
@@ -250,26 +270,29 @@ export default function Explore() {
 		[],
 	)
 
-	// ─── Build heatmap GeoJSON from grid ──────────────────────────────────────
-	const heatmapGeoJSON = useMemo<GeoJSON.FeatureCollection<Point> | null>(() => {
-		if (!interpolationGrid) return null
+	const interpolationGeoJSON = useMemo<FeatureCollection<Polygon> | null>(() => {
+		if (!interpolationResult) return null
+		const { breaks, feature_collection } = interpolationResult
+		const min = breaks[0]
+		const max = breaks[breaks.length - 1]
 		return {
 			type: 'FeatureCollection',
-			features: interpolationGrid.features.map((f) => ({
-				type: 'Feature',
-				geometry: f.geometry,
-				properties: {
-					value: f.properties.value,
-					// normalised 0–1 for MapLibre interpolation expressions
-					norm:
-						interpolationGrid.meta.max === interpolationGrid.meta.min
-							? 0.5
-							: (f.properties.value - interpolationGrid.meta.min) /
-								(interpolationGrid.meta.max - interpolationGrid.meta.min),
-				},
-			})),
+			features: feature_collection.features
+				.map((f) => ({ feature: f, value: f.properties.idwValues?.[selectedStep] }))
+				.filter((x) => Number.isFinite(x.value))
+				// nur Zellen, deren Zentrum in der gezeichneten AOI liegt
+				.filter(({ feature }) => {
+					if (!drawnPolygon || drawnPolygon.geometry.type !== 'Polygon') return true
+					return booleanPointInPolygon(centroid(feature as any), drawnPolygon as any)
+				})
+				.map(({ feature, value }) => ({
+					type: 'Feature' as const,
+					geometry: feature.geometry,
+					// kontinuierliche Farbe statt klassifiziert -> fließender Verlauf
+					properties: { value, fillColor: valueToColor(value!, min, max) },
+				})),
 		}
-	}, [interpolationGrid])
+	}, [interpolationResult, selectedStep, drawnPolygon])
 
 	const handleVoiceSearch = () => {
 		const SpeechRecognition =
@@ -501,16 +524,16 @@ export default function Explore() {
 		])
 	}
 
-	// ─── Interpolation legend values ──────────────────────────────────────────
 	const interpolationLegend = useMemo(() => {
-		if (!interpolationGrid) return null
-		const { min, max } = interpolationGrid.meta
-		const steps = 5
-		return Array.from({ length: steps }, (_, i) => {
-			const value = min + (i / (steps - 1)) * (max - min)
-			return { value: Math.round(value * 10) / 10, color: valueToColor(value, min, max) }
-		})
-	}, [interpolationGrid])
+		if (!interpolationResult) return null
+		const { breaks } = interpolationResult
+		const min = breaks[0]
+		const max = breaks[breaks.length - 1]
+		return breaks.map((b) => ({
+			value: Math.round(b * 10) / 10,
+			color: valueToColor(b, min, max),
+		}))
+	}, [interpolationResult])
 
 	return (
 		<div className="h-full w-full">
@@ -528,7 +551,7 @@ export default function Explore() {
 				)}
 
 				{/* ── Interpolation colour legend ── */}
-				{interpolationGrid && interpolationLegend && (
+				{interpolationResult && interpolationLegend && (
 					<div
 						style={{
 							position: 'absolute',
@@ -543,7 +566,7 @@ export default function Explore() {
 						}}
 					>
 						<div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
-							{interpolationGrid.meta.phenomenon} ({interpolationGrid.meta.method.toUpperCase()})
+							{interpolationMeta?.phenomenon} ({interpolationMeta?.method.toUpperCase()})
 						</div>
 						{[...interpolationLegend].reverse().map((item, i) => (
 							<div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 3 }}>
@@ -752,7 +775,7 @@ export default function Explore() {
 							onPolygonDelete={() => {
 								setDrawnPolygon(null)
 								setShowPanel(false)
-								setInterpolationGrid(null)
+								setInterpolationResult(null)
 							}}
 						/>
 					)}
@@ -772,47 +795,15 @@ export default function Explore() {
 						</Source>
 					)}
 
-					{/* ── Interpolation heatmap layer ── */}
-					{heatmapGeoJSON && (
-						<Source id="interpolation-grid" type="geojson" data={heatmapGeoJSON}>
+					{/* ── Interpolation hexagon fill layer ── */}
+					{interpolationGeoJSON && (
+						<Source id="interpolation-grid" type="geojson" data={interpolationGeoJSON}>
 							<Layer
-								id="interpolation-heatmap"
-								type="heatmap"
+								id="interpolation-fill"
+								type="fill"
 								paint={{
-									'heatmap-weight': ['get', 'norm'],
-									'heatmap-intensity': 1.5,
-									'heatmap-radius': 30,
-									'heatmap-opacity': 0.75,
-									'heatmap-color': [
-										'interpolate',
-										['linear'],
-										['heatmap-density'],
-										0, 'rgba(0,0,255,0)',
-										0.2, 'rgb(0,100,255)',
-										0.4, 'rgb(0,220,100)',
-										0.6, 'rgb(255,220,0)',
-										0.8, 'rgb(255,120,0)',
-										1, 'rgb(220,0,0)',
-									],
-								}}
-							/>
-							{/* Dot layer so individual sensor points are visible on zoom */}
-							<Layer
-								id="interpolation-points"
-								type="circle"
-								paint={{
-									'circle-radius': 4,
-									'circle-color': [
-										'interpolate',
-										['linear'],
-										['get', 'norm'],
-										0, 'rgb(0,100,255)',
-										0.5, 'rgb(0,220,100)',
-										1, 'rgb(220,0,0)',
-									],
-									'circle-stroke-width': 1,
-									'circle-stroke-color': '#fff',
-									'circle-opacity': 0.9,
+									'fill-color': ['get', 'fillColor'],
+									'fill-opacity': 0.7,
 								}}
 							/>
 						</Source>
@@ -825,11 +816,10 @@ export default function Explore() {
 								setShowPanel(false)
 								setDrawingActive(false)
 								setDrawnPolygon(null)
-								setInterpolationGrid(null)
+								setInterpolationResult(null)
 								setInterpolationError(null)
 							}}
 							onRunInterpolation={handleRunInterpolation}
-							isLoading={interpolationLoading}
 						/>
 					)}
 
