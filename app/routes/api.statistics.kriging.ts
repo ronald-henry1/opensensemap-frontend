@@ -8,58 +8,86 @@ import { parseIdwQuery } from '~/lib/api-schemas/idw-query-schema'
 import { StandardResponse } from '~/lib/responses'
 import { type BoxesDataQueryParams } from '~/lib/api-schemas/boxes-data-query-schema'
 
+
+
 export async function loader({ request }: LoaderFunctionArgs) {
-  const parameters = await parseIdwQuery(request)
-
-  const square_km =
-    area(bboxPolygon(parameters.bbox as [number, number, number, number])) / 1e6
-  if (square_km / parameters.cellWidth > 2500) {
-    return StandardResponse.unprocessableContent(
-      'Requested area is too large for the given cell width. Please reduce the area or increase the cell width.',
-    )
-  }
-
-  let result
   try {
-    result = await findMatchingSensors(
-      {
-        phenomenon: parameters.phenomenon,
-        exposure: parameters.exposure,
-      } as BoxesDataQueryParams,
-      parameters.bbox as [number, number, number, number],
-    )
-  } catch (error) {
-    if (error instanceof Response) return error
-    throw error
+    const validatedParameters = await parseIdwQuery(request);
+    const boundingBoxCoordinates = validatedParameters.bbox as [number, number, number, number];
+    const boundingBoxPolygon = bboxPolygon(boundingBoxCoordinates);
+    const requestedAreaSquareKm = area(boundingBoxPolygon) / 1e6;
+    const gridDensityRatio = requestedAreaSquareKm / validatedParameters.cellWidth;
+
+    if (gridDensityRatio > 2500) {
+      return StandardResponse.unprocessableContent(
+        'Der angeforderte Bereich ist für die angegebene Zellenbreite zu groß. Bitte verkleinern Sie den Bereich oder vergrößern Sie die Zellenbreite.',
+      );
+    }
+
+    let sensorFetchResult;
+    try {
+      const sensorQueryParams = {
+        phenomenon: validatedParameters.phenomenon,
+        exposure: validatedParameters.exposure,
+      } as BoxesDataQueryParams;
+      
+      sensorFetchResult = await findMatchingSensors(
+        sensorQueryParams,
+        boundingBoxCoordinates,
+      );
+    } catch (sensorFetchError) {
+      if (sensorFetchError instanceof Response) {
+        return sensorFetchError;
+      }
+      throw sensorFetchError;
+    }
+
+    const sensorMetadataMap = sensorFetchResult.sensorsMap;
+    const activeSensorIds = sensorFetchResult.sensorIds;
+
+    const aggregatedMeasurementRows = await aggregateMeasurements(
+      activeSensorIds,
+      validatedParameters.fromDate,
+      validatedParameters.toDate,
+      validatedParameters.numberTimeSteps,
+      validatedParameters.hourFrom,
+      validatedParameters.hourTo,
+    );
+
+    if (aggregatedMeasurementRows.length === 0) {
+      return StandardResponse.notFound('Für die angegebenen Parameter wurden keine Messwerte gefunden.');
+    }
+
+    const uniqueSensorCountWithData = new Set(
+      aggregatedMeasurementRows.map((row) => row.sensor_id)
+    ).size;
+
+    const computedGridData = kriging_compute({
+      rows: aggregatedMeasurementRows,
+      sensor_maps: sensorMetadataMap,
+      grid_type: validatedParameters.gridType,
+      grid_size: validatedParameters.cellWidth,
+      bbox: boundingBoxCoordinates,
+      cellWidth: validatedParameters.cellWidth,
+      power: validatedParameters.power,
+      numberTimeSteps: validatedParameters.numberTimeSteps,
+      fromDate: validatedParameters.fromDate,
+      toDate: validatedParameters.toDate,
+      numClass: validatedParameters.numClasses,
+      variogramModel: validatedParameters.variogramModel,
+      logTransform: validatedParameters.logTransform,
+    });
+
+    return Response.json({ 
+      code: 'success', 
+      data: { 
+        ...computedGridData, 
+        sensorCount: uniqueSensorCountWithData 
+      } 
+    });
+
+  } catch (globalLoaderError) {
+    console.error("Kritischer Fehler im Loader bei der Vorbereitung der Kriging-Interpolation:", globalLoaderError);
+    throw globalLoaderError;
   }
-
-  const { sensorsMap: sensor_maps, sensorIds: sensor_ids } = result
-
-  const rows = await aggregateMeasurements(
-    sensor_ids,
-    parameters.fromDate,
-    parameters.toDate,
-    parameters.numberTimeSteps,
-    parameters.hourFrom,
-    parameters.hourTo,
-  )
-  if (rows.length === 0) {
-    return StandardResponse.notFound('No measurements found for the given parameters.')
-  }
-
-  const data = kriging_compute({
-    rows,
-    sensor_maps,
-    grid_type: parameters.gridType,
-    grid_size: parameters.cellWidth,
-    bbox: parameters.bbox as [number, number, number, number],
-    cellWidth: parameters.cellWidth,
-    power: parameters.power,
-    numberTimeSteps: parameters.numberTimeSteps,
-    fromDate: parameters.fromDate,
-    toDate: parameters.toDate,
-    numClass: parameters.numClasses,
-  })
-
-  return Response.json({ code: 'success', data })
 }

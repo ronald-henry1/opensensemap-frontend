@@ -41,6 +41,9 @@ import InterpolationPanel from '~/components/map/interpolation-panel'
 import booleanPointInPolygon from '@turf/boolean-point-in-polygon'
 import centroid from '@turf/centroid'
 
+
+
+
 export async function action({ request }: { request: Request }) {
 	const deviceLimit = 50
 	const sensorIds: Array<string> = []
@@ -149,22 +152,52 @@ if (process.env.NODE_ENV === 'production') {
 	currentDate = new Date(Date.now() - 1000 * 600)
 }
 
-// ─── Types ────────────────────────────────────────────────────────────────────
+
+
+
 
 interface IdwResult {
 	breaks: number[]
 	feature_collection: GeoJSON.FeatureCollection<GeoJSON.Polygon, { idwValues: number[] }>
 	time_steps: string[]
+	confidenceLevel?: 'high' | 'medium' | 'low' | null
+	sensorCount?: number
 }
 
-// ─── Helper: value → colour (continuous, green → yellow → red) ───────────────
 
 function valueToColor(value: number, min: number, max: number): string {
-	const ratio = max === min ? 0.5 : (value - min) / (max - min)
-	const r = Math.round(ratio < 0.5 ? ratio * 2 * 255 : 255)
-	const g = Math.round(ratio < 0.5 ? 255 : (1 - ratio) * 2 * 255)
-	const b = Math.round((1 - ratio) * 80)
-	return `rgb(${r},${g},${b})`
+  try {
+    let normalizedRatio = 0.5;
+
+    if (max !== min) {
+      const rawRatio = (value - min) / (max - min);
+      normalizedRatio = Math.max(0, Math.min(1, rawRatio));
+    }
+
+    const colorStops = [
+      [0, 0, 200],
+      [0, 200, 255],
+      [255, 160, 0],
+      [220, 0, 0]
+    ] as const;
+
+    const totalSegments = colorStops.length - 1;
+    const segmentPosition = normalizedRatio * totalSegments;
+    const currentSegmentIndex = Math.min(Math.floor(segmentPosition), colorStops.length - 2);
+    const segmentInterpolationFactor = segmentPosition - currentSegmentIndex;
+
+    const startColor = colorStops[currentSegmentIndex];
+    const endColor = colorStops[currentSegmentIndex + 1];
+
+    const redComponent = Math.round(startColor[0] + segmentInterpolationFactor * (endColor[0] - startColor[0]));
+    const greenComponent = Math.round(startColor[1] + segmentInterpolationFactor * (endColor[1] - startColor[1]));
+    const blueComponent = Math.round(startColor[2] + segmentInterpolationFactor * (endColor[2] - startColor[2]));
+
+    return `rgb(${redComponent},${greenComponent},${blueComponent})`;
+  } catch (error) {
+    console.error("Fehler bei der Farbberechnung für den Wert:", value, error);
+    return "rgb(0,0,0)";
+  }
 }
 
 export default function Explore() {
@@ -183,12 +216,12 @@ export default function Explore() {
 	const [hoveredFeatureId, setHoveredFeatureId] = useState<string | number | null>(null)
 	const [isListening, setIsListening] = useState(false)
 
-	// ─── Interpolation state ───────────────────────────────────────────────────
 	const [interpolationResult, setInterpolationResult] = useState<IdwResult | null>(null)
 	const [interpolationMeta, setInterpolationMeta] = useState<{ phenomenon: string; method: string } | null>(null)
 	const [interpolationLoading, setInterpolationLoading] = useState(false)
 	const [interpolationError, setInterpolationError] = useState<string | null>(null)
-	const selectedStep = 0 // später: useState für Zeitschritt-Slider
+	const [interpolationSensorCount, setInterpolationSensorCount] = useState<number | null>(null)
+	const selectedStep = 0 
 
 	const handleDrawClick = () => {
 		setDrawingActive(!drawingActive)
@@ -197,10 +230,10 @@ export default function Explore() {
 			setDrawnPolygon(null)
 			setInterpolationResult(null)
 			setInterpolationError(null)
+			setInterpolationSensorCount(null)
 		}
 	}
 
-	// ─── Run interpolation ─────────────────────────────────────────────────────
 	const handleRunInterpolation = useCallback(
 		async (params: {
 			polygon: GeoJSON.Feature
@@ -210,160 +243,254 @@ export default function Explore() {
 			method: 'idw' | 'kriging'
 			hourFrom: number
 			hourTo: number
+			variogramModel: 'spherical' | 'exponential' | 'gaussian'
+			logTransform: boolean
 		}) => {
-			setInterpolationLoading(true)
-			setInterpolationError(null)
-			setInterpolationResult(null)
+			setInterpolationLoading(true);
+			setInterpolationError(null);
+			setInterpolationResult(null);
 
 			try {
-				// bbox aus dem Polygon
-				const ring = (params.polygon.geometry as GeoJSON.Polygon).coordinates[0]
-				const lngs = ring.map((c) => c[0])
-				const lats = ring.map((c) => c[1])
-				const minLng = Math.min(...lngs)
-				const minLat = Math.min(...lats)
-				const maxLng = Math.max(...lngs)
-				const maxLat = Math.max(...lats)
-
-				
-				const fromIso = new Date(params.fromDate).toISOString()
-				const toPlusDay = new Date(new Date(params.toDate).getTime() + 24 * 60 * 60 * 1000)
-				const now = new Date()
-				const toIso = (toPlusDay > now ? now : toPlusDay).toISOString()
-
-				const qs = new URLSearchParams({
-					phenomenon: params.phenomenon,
-					bbox: [minLng, minLat, maxLng, maxLat].join(','),
-					fromDate: fromIso,
-					toDate: toIso,
-					cellWidth: '0.05',
-					hourFrom: String(params.hourFrom),
-					hourTo: String(params.hourTo),
-				})
-
-				const path = params.method === 'kriging' ? 'kriging' : 'idw'
-				const res = await fetch(`/api/statistics/${path}?${qs.toString()}`)
-
-				if (!res.ok) {
-					const err = await res.json().catch(() => ({ error: 'Unknown error' }))
-					throw new Error(err.error ?? err.message ?? `HTTP ${res.status}`)
+				if (!params.polygon || !params.polygon.geometry) {
+					throw new Error("Invalid polygon geometry provided.");
 				}
 
-				const json = await res.json()
-				setInterpolationResult(json.data as IdwResult)
-				setInterpolationMeta({ phenomenon: params.phenomenon, method: params.method })
+				const polygonGeometry = params.polygon.geometry as GeoJSON.Polygon;
+				const outerRingCoordinates = polygonGeometry.coordinates[0];
+				
+				const longitudeValues = outerRingCoordinates.map((coordinate) => coordinate[0]);
+				const latitudeValues = outerRingCoordinates.map((coordinate) => coordinate[1]);
+				
+				const minimumLongitude = Math.min(...longitudeValues);
+				const minimumLatitude = Math.min(...latitudeValues);
+				const maximumLongitude = Math.max(...longitudeValues);
+				const maximumLatitude = Math.max(...latitudeValues);
 
-				// Karte auf die Polygon-Grenzen zoomen
-				mapRef.current?.fitBounds(
-					[
-						[minLng, minLat],
-						[maxLng, maxLat],
-					],
-					{ padding: 60, duration: 800 },
-				)
-			} catch (e: any) {
-				setInterpolationError(e.message ?? 'Interpolation failed')
+				const meanLatitudeRadians = ((minimumLatitude + maximumLatitude) / 2) * (Math.PI / 180);
+				const boundingBoxWidthKm = (maximumLongitude - minimumLongitude) * Math.cos(meanLatitudeRadians) * 111.32;
+				const boundingBoxHeightKm = (maximumLatitude - minimumLatitude) * 110.57;
+				const boundingBoxAreaKm2 = boundingBoxWidthKm * boundingBoxHeightKm;
+				
+				const calculatedCellWidth = Math.max(0.1, Math.min(20, Math.sqrt(boundingBoxAreaKm2 / (400 * 0.866))));
+
+				const fromDateIsoString = new Date(params.fromDate).toISOString();
+				const toDatePlusOneDay = new Date(new Date(params.toDate).getTime() + 24 * 60 * 60 * 1000);
+				const currentDateTime = new Date();
+				
+				let targetToDate = toDatePlusOneDay;
+				if (toDatePlusOneDay > currentDateTime) {
+					targetToDate = currentDateTime;
+				}
+				const toDateIsoString = targetToDate.toISOString();
+
+				const urlSearchParameters = new URLSearchParams({
+					phenomenon: params.phenomenon,
+					bbox: [minimumLongitude, minimumLatitude, maximumLongitude, maximumLatitude].join(','),
+					fromDate: fromDateIsoString,
+					toDate: toDateIsoString,
+					cellWidth: calculatedCellWidth.toFixed(4),
+					hourFrom: String(params.hourFrom),
+					hourTo: String(params.hourTo),
+					variogramModel: params.variogramModel,
+					logTransform: String(params.logTransform),
+				});
+
+				let apiEndpointPath = 'idw';
+				if (params.method === 'kriging') {
+					apiEndpointPath = 'kriging';
+				}
+
+				let apiResponse;
+				try {
+					apiResponse = await fetch(`/api/statistics/${apiEndpointPath}?${urlSearchParameters.toString()}`);
+				} catch (networkError: any) {
+					throw new Error(`Network request failed: ${networkError.message}`);
+				}
+
+				if (!apiResponse.ok) {
+					let errorResponseData;
+					try {
+						errorResponseData = await apiResponse.json();
+					} catch (jsonParseError) {
+						errorResponseData = { error: 'Unknown error' };
+					}
+					
+					const errorMessage = errorResponseData.error ?? errorResponseData.message ?? `HTTP ${apiResponse.status}`;
+					throw new Error(errorMessage);
+				}
+
+				const responseData = await apiResponse.json();
+				setInterpolationResult(responseData.data as IdwResult);
+				setInterpolationMeta({ phenomenon: params.phenomenon, method: params.method });
+				setInterpolationSensorCount(responseData.data.sensorCount ?? null);
+
+				if (mapRef.current) {
+					mapRef.current.fitBounds(
+						[
+							[minimumLongitude, minimumLatitude],
+							[maximumLongitude, maximumLatitude],
+						],
+						{ padding: 60, duration: 800 },
+					);
+				}
+			} catch (interpolationError: any) {
+				const finalErrorMessage = interpolationError.message ?? 'Interpolation failed';
+				setInterpolationError(finalErrorMessage);
 			} finally {
-				setInterpolationLoading(false)
+				setInterpolationLoading(false);
 			}
 		},
 		[],
 	)
 
 	const interpolationGeoJSON = useMemo<FeatureCollection<Polygon> | null>(() => {
-		if (!interpolationResult) return null
-		const { breaks, feature_collection } = interpolationResult
-		const min = breaks[0]
-		const max = breaks[breaks.length - 1]
-		return {
-			type: 'FeatureCollection',
-			features: feature_collection.features
-				.map((f) => ({ feature: f, value: f.properties.idwValues?.[selectedStep] }))
-				.filter((x) => Number.isFinite(x.value))
-				// nur Zellen, deren Zentrum in der gezeichneten AOI liegt
-				.filter(({ feature }) => {
-					if (!drawnPolygon || drawnPolygon.geometry.type !== 'Polygon') return true
-					return booleanPointInPolygon(centroid(feature as any), drawnPolygon as any)
-				})
-				.map(({ feature, value }) => ({
-					type: 'Feature' as const,
-					geometry: feature.geometry,
-					// kontinuierliche Farbe statt klassifiziert -> fließender Verlauf
-					properties: { value, fillColor: valueToColor(value!, min, max) },
-				})),
+	try {
+		if (!interpolationResult) {
+		return null;
 		}
+
+		const { breaks, feature_collection } = interpolationResult;
+		const minimumBreakValue = breaks[0];
+		const maximumBreakValue = breaks[breaks.length - 1];
+
+		const featuresWithStepValue = feature_collection.features.map((gridFeature) => {
+		const stepValue = gridFeature.properties.idwValues?.[selectedStep];
+		return { gridFeature, stepValue };
+		});
+
+		const featuresWithFiniteValues = featuresWithStepValue.filter((item) => {
+		return Number.isFinite(item.stepValue);
+		});
+
+		const spatiallyFilteredFeatures = featuresWithFiniteValues.filter(({ gridFeature }) => {
+		if (!drawnPolygon) {
+			return true;
+		}
+		if (drawnPolygon.geometry.type !== 'Polygon') {
+			return true;
+		}
+		
+		const featureCentroid = centroid(gridFeature as any);
+		return booleanPointInPolygon(featureCentroid, drawnPolygon as any);
+		});
+
+		const styledGeoJsonFeatures = spatiallyFilteredFeatures.map(({ gridFeature, stepValue }) => {
+		const calculatedFillColor = valueToColor(stepValue!, minimumBreakValue, maximumBreakValue);
+		
+		return {
+			type: 'Feature' as const,
+			geometry: gridFeature.geometry,
+			properties: { 
+			value: stepValue, 
+			fillColor: calculatedFillColor 
+			},
+		};
+		});
+
+		return {
+		type: 'FeatureCollection',
+		features: styledGeoJsonFeatures,
+		};
+		
+	} catch (error) {
+		console.error("Fehler bei der Berechnung des Interpolation-GeoJSONs:", error);
+		return null;
+	}
 	}, [interpolationResult, selectedStep, drawnPolygon])
 
 	const handleVoiceSearch = () => {
+	try {
 		const SpeechRecognition =
-			(window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+		(window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
 
 		if (!SpeechRecognition) {
-			alert('Voice search not supported in this browser. Please use Chrome or Edge.')
-			return
+		alert('Die Sprachsuche wird in diesem Browser nicht unterstützt. Bitte verwenden Sie Chrome oder Edge.');
+		return;
 		}
 
-		const recognition = new SpeechRecognition()
-		recognition.lang = 'en-US'
-		recognition.continuous = false
-		recognition.interimResults = false
+		const speechRecognitionInstance = new SpeechRecognition();
+		speechRecognitionInstance.lang = 'en-US';
+		speechRecognitionInstance.continuous = false;
+		speechRecognitionInstance.interimResults = false;
 
-		recognition.onstart = () => setIsListening(true)
-		recognition.onend = () => setIsListening(false)
-		recognition.onerror = (e: any) => {
-			setIsListening(false)
-			alert('Voice error: ' + e.error)
-		}
+		speechRecognitionInstance.onstart = () => {
+		setIsListening(true);
+		};
 
-		recognition.onresult = async (event: any) => {
-			const transcript = event.results[0][0].transcript
-			const cleanTranscript = transcript.replace(/[.!?,]$/g, '').trim()
-			const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
-				cleanTranscript,
-			)}&format=json&limit=1`
+		speechRecognitionInstance.onend = () => {
+		setIsListening(false);
+		};
 
-			try {
-				const res = await fetch(url, { headers: { 'Accept-Language': 'en' } })
-				const data = await res.json()
+		speechRecognitionInstance.onerror = (speechRecognitionError: any) => {
+		setIsListening(false);
+		alert('Voice error: ' + speechRecognitionError.error);
+		};
 
-				if (data && data.length > 0) {
-					const lng = parseFloat(data[0].lon)
-					const lat = parseFloat(data[0].lat)
-					const placeName = data[0].display_name
+		speechRecognitionInstance.onresult = async (recognitionEvent: any) => {
+		try {
+			const spokenTranscript = recognitionEvent.results[0][0].transcript;
+			const cleanedTranscript = spokenTranscript.replace(/[.!?,]$/g, '').trim();
+			const nominatimSearchUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+			cleanedTranscript,
+			)}&format=json&limit=1`;
 
-					mapRef.current?.flyTo({ center: [lng, lat], zoom: 11, duration: 2000 })
+			const apiResponse = await fetch(nominatimSearchUrl, {
+			headers: { 'Accept-Language': 'en' },
+			});
 
-					const offset = 0.05
-					const polygon: GeoJSON.Feature = {
-						type: 'Feature',
-						properties: { name: placeName },
-						geometry: {
-							type: 'Polygon',
-							coordinates: [
-								[
-									[lng - offset, lat - offset],
-									[lng + offset, lat - offset],
-									[lng + offset, lat + offset],
-									[lng - offset, lat + offset],
-									[lng - offset, lat - offset],
-								],
-							],
-						},
-					}
-
-					setDrawnPolygon(polygon)
-					setShowPanel(true)
-					alert(`Found: ${placeName}\nDrawing area around it...`)
-				} else {
-					alert(`Could not find location: "${cleanTranscript}"`)
-				}
-			} catch (err) {
-				alert('Error searching for location: ' + err)
+			if (!apiResponse.ok) {
+			throw new Error(`HTTP status error: ${apiResponse.status}`);
 			}
-		}
 
-		recognition.start()
+			const locationSearchResults = await apiResponse.json();
+
+			if (locationSearchResults && locationSearchResults.length > 0) {
+			const matchedLocationData = locationSearchResults[0];
+			const targetLongitude = parseFloat(matchedLocationData.lon);
+			const targetLatitude = parseFloat(matchedLocationData.lat);
+			const locationDisplayName = matchedLocationData.display_name;
+
+			mapRef.current?.flyTo({
+				center: [targetLongitude, targetLatitude],
+				zoom: 11,
+				duration: 2000,
+			});
+
+			const boundingBoxOffset = 0.05;
+			const generatedBoundingPolygon: GeoJSON.Feature = {
+				type: 'Feature',
+				properties: { name: locationDisplayName },
+				geometry: {
+				type: 'Polygon',
+				coordinates: [
+					[
+					[targetLongitude - boundingBoxOffset, targetLatitude - boundingBoxOffset],
+					[targetLongitude + boundingBoxOffset, targetLatitude - boundingBoxOffset],
+					[targetLongitude + boundingBoxOffset, targetLatitude + boundingBoxOffset],
+					[targetLongitude - boundingBoxOffset, targetLatitude + boundingBoxOffset],
+					[targetLongitude - boundingBoxOffset, targetLatitude - boundingBoxOffset],
+					],
+				],
+				},
+			};
+
+			setDrawnPolygon(generatedBoundingPolygon);
+			setShowPanel(true);
+			alert(`Found: ${locationDisplayName}\nDrawing area around it...`);
+			} else {
+			alert(`Konnte den Ort nicht finden "${cleanedTranscript}"`);
+			}
+		} catch (locationSearchError: any) {
+			console.error("Fehler bei der Geolokalisierung über Spracheingabe:", locationSearchError);
+			alert('Fehler bei der Suche nach dem Standort: ' + locationSearchError.message);
+		}
+		};
+
+		speechRecognitionInstance.start();
+	} catch (initializationError) {
+		console.error("Kritischer Fehler bei der Initialisierung der Spracherkennung:", initializationError);
 	}
+	};
 
 	const deviceNamePopup = useMemo(
 		() =>
@@ -525,14 +652,30 @@ export default function Explore() {
 	}
 
 	const interpolationLegend = useMemo(() => {
-		if (!interpolationResult) return null
-		const { breaks } = interpolationResult
-		const min = breaks[0]
-		const max = breaks[breaks.length - 1]
-		return breaks.map((b) => ({
-			value: Math.round(b * 10) / 10,
-			color: valueToColor(b, min, max),
-		}))
+	try {
+		if (!interpolationResult) {
+		return null;
+		}
+
+		const { breaks } = interpolationResult;
+		const minimumBreakValue = breaks[0];
+		const maximumBreakValue = breaks[breaks.length - 1];
+
+		const formattedLegendItems = breaks.map((breakpointValue) => {
+		const roundedValue = Math.round(breakpointValue * 10) / 10;
+		const assignedColor = valueToColor(breakpointValue, minimumBreakValue, maximumBreakValue);
+	
+		return {
+			value: roundedValue,
+			color: assignedColor,
+		};
+		});
+
+		return formattedLegendItems;
+	} catch (error) {
+		console.error("Fehler bei der Generierung der Interpolations-Legende:", error);
+		return null;
+	}
 	}, [interpolationResult])
 
 	return (
@@ -550,7 +693,6 @@ export default function Explore() {
 					<Legend title={selectedPheno.label.item[0].text} values={legendLabels()} />
 				)}
 
-				{/* ── Interpolation colour legend ── */}
 				{interpolationResult && interpolationLegend && (
 					<div
 						style={{
@@ -565,9 +707,18 @@ export default function Explore() {
 							minWidth: 160,
 						}}
 					>
-						<div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
+						<div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>
 							{interpolationMeta?.phenomenon} ({interpolationMeta?.method.toUpperCase()})
 						</div>
+						{interpolationResult?.confidenceLevel && (
+							<div style={{ marginBottom: 6 }}>
+								{{
+									high:   <span style={{ fontSize: 11, background: '#dcfce7', color: '#166534', borderRadius: 4, padding: '1px 6px' }}>Confidence: High</span>,
+									medium: <span style={{ fontSize: 11, background: '#fef9c3', color: '#854d0e', borderRadius: 4, padding: '1px 6px' }}>Confidence: Medium</span>,
+									low:    <span style={{ fontSize: 11, background: '#fee2e2', color: '#991b1b', borderRadius: 4, padding: '1px 6px' }}>Confidence: Low — sparse data</span>,
+								}[interpolationResult.confidenceLevel]}
+							</div>
+						)}
 						{[...interpolationLegend].reverse().map((item, i) => (
 							<div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 3 }}>
 								<div
@@ -585,7 +736,6 @@ export default function Explore() {
 					</div>
 				)}
 
-				{/* ── Loading / error overlay ── */}
 				{interpolationLoading && (
 					<div
 						style={{
@@ -602,7 +752,7 @@ export default function Explore() {
 							fontWeight: 500,
 						}}
 					>
-						⏳ Running interpolation…
+						 Running interpolation…
 					</div>
 				)}
 
@@ -622,7 +772,7 @@ export default function Explore() {
 							color: '#b91c1c',
 						}}
 					>
-						⚠️ {interpolationError}
+						 {interpolationError}
 					</div>
 				)}
 
@@ -795,7 +945,6 @@ export default function Explore() {
 						</Source>
 					)}
 
-					{/* ── Interpolation hexagon fill layer ── */}
 					{interpolationGeoJSON && (
 						<Source id="interpolation-grid" type="geojson" data={interpolationGeoJSON}>
 							<Layer
@@ -818,8 +967,10 @@ export default function Explore() {
 								setDrawnPolygon(null)
 								setInterpolationResult(null)
 								setInterpolationError(null)
+								setInterpolationSensorCount(null)
 							}}
 							onRunInterpolation={handleRunInterpolation}
+							usedSensorCount={interpolationSensorCount}
 						/>
 					)}
 

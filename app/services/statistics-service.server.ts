@@ -14,7 +14,7 @@ export const getStatistics = async (humanReadable: boolean = false) => {
 		return Number(count.approximate_row_count)
 	}
 	const rowCountTimeBucket = async (
-		table: any, // Ideally, this should be the actual table type, but TypeScript can't infer it generically
+		table: any, 
 		timeColumn: any,
 		intervalMillis: number,
 	) => {

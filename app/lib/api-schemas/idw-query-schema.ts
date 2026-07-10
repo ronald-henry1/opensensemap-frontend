@@ -10,12 +10,20 @@ const IdwQuerySchema = z.object({
 
   bbox: z
     .union([
-      z.string().transform((s) => s.split(',').map((x) => Number(x.trim()))),
+      z.string().transform((rawBboxString) => {
+        return rawBboxString.split(',').map((coordinateString) => Number(coordinateString.trim()));
+      }),
       z
         .array(z.union([z.string(), z.number()]))
-        .transform((arr) => arr.map((x) => Number(x))),
+        .transform((coordinateArray) => {
+          return coordinateArray.map((element) => Number(element));
+        }),
     ])
-    .refine((arr) => arr.length === 4 && arr.every((n) => !isNaN(n)), {
+    .refine((parsedCoordinates) => {
+      const hasCorrectLength = parsedCoordinates.length === 4;
+      const allElementsAreNumbers = parsedCoordinates.every((numericValue) => !isNaN(numericValue));
+      return hasCorrectLength && allElementsAreNumbers;
+    }, {
       message: 'bbox must contain exactly 4 numeric coordinates',
     }),
 
@@ -23,14 +31,14 @@ const IdwQuerySchema = z.object({
     .union([
       z
         .string()
-        .transform((s) =>
-          s.split(',').map((x) => x.trim() as DeviceExposureType),
-        ),
+        .transform((rawExposureString) => {
+          return rawExposureString.split(',').map((exposureType) => exposureType.trim() as DeviceExposureType);
+        }),
       z
         .array(z.string())
-        .transform((arr) =>
-          arr.map((s) => String(s).trim() as DeviceExposureType),
-        ),
+        .transform((rawExposureArray) => {
+          return rawExposureArray.map((element) => String(element).trim() as DeviceExposureType);
+        }),
     ])
     .optional(),
 
@@ -39,6 +47,17 @@ const IdwQuerySchema = z.object({
   cellWidth: z.coerce.number().min(0.001).default(1),
 
   power: z.coerce.number().min(1).max(9).default(3),
+
+  variogramModel: z.enum(['spherical', 'exponential', 'gaussian']).default('spherical'),
+
+  logTransform: z
+    .union([
+      z.boolean(),
+      z.string().transform((rawBooleanString) => {
+        return rawBooleanString === 'true';
+      }),
+    ])
+    .default(false),
 
   numberTimeSteps: z.coerce.number().int().min(1).max(10).default(1),
 
@@ -49,51 +68,55 @@ const IdwQuerySchema = z.object({
 
   fromDate: z
     .string()
-    .transform((s) => new Date(s))
-    .refine((d) => !isNaN(d.getTime()), { message: 'fromDate is invalid' })
+    .transform((dateString) => new Date(dateString))
+    .refine((parsedDate) => !isNaN(parsedDate.getTime()), { message: 'fromDate is invalid' })
     .optional()
-    .prefault(() =>
-      new Date(Date.now() - 15 * 60 * 1000).toISOString(),
-    ),
+    .prefault(() => new Date(Date.now() - 15 * 60 * 1000).toISOString()),
 
   toDate: z
     .string()
-    .transform((s) => new Date(s))
-    .refine((d) => !isNaN(d.getTime()), { message: 'toDate is invalid' })
+    .transform((dateString) => new Date(dateString))
+    .refine((parsedDate) => !isNaN(parsedDate.getTime()), { message: 'toDate is invalid' })
     .optional()
     .prefault(() => new Date().toISOString()),
 })
 
 export type IdwQueryParams = z.infer<typeof IdwQuerySchema>
 
-export async function parseIdwQuery(
-  request: Request,
-): Promise<IdwQueryParams> {
-  const url = new URL(request.url)
-  const params = Object.fromEntries(url.searchParams)
 
-  const parseResult = IdwQuerySchema.safeParse(params)
+export async function parseIdwQuery(request: Request): Promise<IdwQueryParams> {
+  try {
+    const requestUrl = new URL(request.url);
+    const rawQueryParameters = Object.fromEntries(requestUrl.searchParams);
 
-  if (!parseResult.success) {
-    const firstError = parseResult.error.issues[0]
-    const message = firstError.message || 'Invalid query parameters'
-    throw StandardResponse.badRequest(message)
+    const zodParsingResult = IdwQuerySchema.safeParse(rawQueryParameters);
+
+    if (!zodParsingResult.success) {
+      const firstParsingIssue = zodParsingResult.error.issues[0];
+      const validationErrorMessage = firstParsingIssue.message || 'Invalid query parameters';
+      throw StandardResponse.badRequest(validationErrorMessage);
+    }
+
+    const validatedQueryData = zodParsingResult.data;
+
+    const currentDateTime = new Date();
+    if (validatedQueryData.toDate > currentDateTime) {
+      throw StandardResponse.badRequest(
+        'Invalid time frame specified: toDate is in the future',
+      );
+    }
+
+    if (validatedQueryData.fromDate >= validatedQueryData.toDate) {
+      throw StandardResponse.badRequest('fromDate must be before toDate');
+    }
+
+    if (validatedQueryData.hourFrom >= validatedQueryData.hourTo) {
+      throw StandardResponse.badRequest('hourFrom must be before hourTo');
+    }
+
+    return validatedQueryData;
+  } catch (error) {
+    console.error("Fehler beim Parsen der IDW-Query-Parameter:", error);
+    throw error;
   }
-
-  const data = parseResult.data
-
-  // Zusätzliche Validierungen
-  if (data.toDate > new Date()) {
-    throw StandardResponse.badRequest(
-      'Invalid time frame specified: toDate is in the future',
-    )
-  }
-  if (data.fromDate >= data.toDate) {
-    throw StandardResponse.badRequest('fromDate must be before toDate')
-  }
-  if (data.hourFrom >= data.hourTo) {
-    throw StandardResponse.badRequest('hourFrom must be before hourTo')
-  }
-
-  return data
 }

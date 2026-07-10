@@ -35,74 +35,124 @@ type Options_sensors = {
 }
 
 export function idw_compute(options: Options_sensors) {
+  try {
+    const gridFeatureCollection = grid_definition[options.grid_type](
+      options.bbox,
+      options.cellWidth,
+      { units: 'kilometers' },
+    );
 
-    const compute_grid = grid_definition[options.grid_type](options.bbox, options.cellWidth, { units: 'kilometers' })
+    const gridCentroids = gridFeatureCollection.features.map((feature) => {
+      return centroid(feature);
+    });
 
-    const grid_centers = compute_grid.features.map((feature) => centroid(feature))
-    for (const c of compute_grid.features) {
-        ;(c.properties as any).idwValues = []
+    for (const gridFeature of gridFeatureCollection.features) {
+      const propertyContainer = gridFeature.properties as any;
+      propertyContainer.idwValues = [];
     }
 
-    const byBucket = new Map<number, AggregatedBucket[]>()
-    for(const row of options.rows) {
-        const list = byBucket.get(row.bucket) || []
-        list.push(row)
-        byBucket.set(row.bucket, list)
+    const rowsByBucketMap = new Map<number, AggregatedBucket[]>();
+    for (const sensorDataRow of options.rows) {
+      const bucketRowsList = rowsByBucketMap.get(sensorDataRow.bucket) || [];
+      bucketRowsList.push(sensorDataRow);
+      rowsByBucketMap.set(sensorDataRow.bucket, bucketRowsList);
     }
 
-    const all_values: number[] = []
+    const collectedObservationValues: number[] = [];
+    const timeStepDurationInMs = (options.toDate.getTime() - options.fromDate.getTime()) / options.numberTimeSteps;
+    const formattedTimeSteps: string[] = [];
 
-    const diff_mean_time = (options.toDate.getTime() - options.fromDate.getTime()) / options.numberTimeSteps
-    const time_steps: string[] = []
+    for (let timeStepIndex = 0; timeStepIndex < options.numberTimeSteps; timeStepIndex++) {
+      const currentBucketIndex = timeStepIndex + 1;
+      const rowsInCurrentBucket = rowsByBucketMap.get(currentBucketIndex) ?? [];
 
-    for(let i = 0; i < options.numberTimeSteps; i++) {
-        const buck_index = i + 1
-        const rows = byBucket.get(buck_index) ?? []
-
-        const rawCps: ControlPoint[] = []
-        for(const row of rows) {
-            const meta = options.sensor_maps[row.sensor_id]
-            if(!meta) continue
-            const value = Number(row.avg)
-            if(isNaN(value)) continue
-            rawCps.push({ x: meta.lon, y: meta.lat, v: value })
+      const unfilteredControlPoints: ControlPoint[] = [];
+      for (const row of rowsInCurrentBucket) {
+        const sensorMetadata = options.sensor_maps[row.sensor_id];
+        
+        if (!sensorMetadata) {
+          continue;
         }
-        const cps = cleanControlPoints(rawCps)
-        for (const c of cps) all_values.push(c.v)
-        const control_points = cps.map((c) => point([c.x, c.y], { value: c.v }))
 
-        for(let j = 0; j< grid_centers.length; j++) {
-            let zaehler = 0
-            let nenner = 0
-            let exact = null as number | null
-            for(const control_point of control_points) {
-                const dist = distance(grid_centers[j], control_point, { units: 'kilometers' })
-                if(dist === 0) {
-                    exact = control_point.properties!.value
-                    break
-                }
-                const w = 1 / Math.pow(dist, options.power)
-                nenner = nenner + w
-                zaehler = zaehler + w * control_point.properties!.value
+        const sensorValue = Number(row.avg);
+        
+        if (isNaN(sensorValue)) {
+          continue;
+        }
+
+        unfilteredControlPoints.push({ 
+          x: sensorMetadata.lon, 
+          y: sensorMetadata.lat, 
+          v: sensorValue 
+        });
+      }
+
+      const cleanedControlPoints = cleanControlPoints(unfilteredControlPoints);
+      for (const controlPoint of cleanedControlPoints) {
+        collectedObservationValues.push(controlPoint.v);
+      }
+
+      const turfControlPoints = cleanedControlPoints.map((pointData) => {
+        return point([pointData.x, pointData.y], { value: pointData.v });
+      });
+
+      for (let centroidIndex = 0; centroidIndex < gridCentroids.length; centroidIndex++) {
+        try {
+          let weightedValueSum = 0;
+          let weightSum = 0;
+          let exactMatchValue: number | null = null;
+
+          for (const controlPoint of turfControlPoints) {
+            const distanceToControlPoint = distance(gridCentroids[centroidIndex], controlPoint, { units: 'kilometers' });
+            
+            if (distanceToControlPoint === 0) {
+              exactMatchValue = controlPoint.properties!.value;
+              break;
             }
 
-            const v = exact !== null ? exact : control_points.length > 0 ? zaehler / nenner : NaN
-            ;(compute_grid.features[j].properties as any).idwValues.push(v)
-        }
+            const inverseDistanceWeight = 1 / Math.pow(distanceToControlPoint, options.power);
+            weightSum = weightSum + inverseDistanceWeight;
+            weightedValueSum = weightedValueSum + inverseDistanceWeight * controlPoint.properties!.value;
+          }
 
-        time_steps.push(new Date(options.fromDate.getTime() + diff_mean_time * i + diff_mean_time / 2).toISOString())
+          let interpolatedValue: number;
+          if (exactMatchValue !== null) {
+            interpolatedValue = exactMatchValue;
+          } else if (turfControlPoints.length > 0) {
+            interpolatedValue = weightedValueSum / weightSum;
+          } else {
+            interpolatedValue = NaN;
+          }
+
+          const targetFeatureProperties = gridFeatureCollection.features[centroidIndex].properties as any;
+          targetFeatureProperties.idwValues.push(interpolatedValue);
+
+        } catch (innerIdwError) {
+          console.error(`Warnung: Fehler bei IDW-Berechnung für Grid Zentrum ${centroidIndex} in Zeitschritt ${timeStepIndex}:`, innerIdwError);
+          const targetFeatureProperties = gridFeatureCollection.features[centroidIndex].properties as any;
+          targetFeatureProperties.idwValues.push(NaN);
+        }
+      }
+
+      const currentStepMiddleMs = options.fromDate.getTime() + (timeStepDurationInMs * timeStepIndex) + (timeStepDurationInMs / 2);
+      formattedTimeSteps.push(new Date(currentStepMiddleMs).toISOString());
     }
 
-    const breaks: number[] = []
-    if(all_values.length > 0) {
-        for(let i = 0; i < options.numClass; i++) {
-            breaks.push(quantile(all_values, i / (options.numClass - 1)))
-        }
+    const classificationBreaks: number[] = [];
+    if (collectedObservationValues.length > 0) {
+      for (let classIndex = 0; classIndex < options.numClass; classIndex++) {
+        classificationBreaks.push(quantile(collectedObservationValues, classIndex / (options.numClass - 1)));
+      }
     }
 
     return {
-        breaks,
-        feature_collection: compute_grid as FeatureCollection<Polygon, { idwValues: number[] }>,
-        time_steps
-    }
+      breaks: classificationBreaks,
+      feature_collection: gridFeatureCollection as FeatureCollection<Polygon, { idwValues: number[] }>,
+      time_steps: formattedTimeSteps
+    };
+
+  } catch (error) {
+    console.error("Kritischer Abbruch bei der Ausführung von idw_compute:", error);
+    throw error;
+  }
 }
