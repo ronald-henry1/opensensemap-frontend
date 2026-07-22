@@ -12,7 +12,35 @@ export async function aggregateMeasurements(
   hourFrom: number = 0,
   hourTo: number = 24,
 ): Promise<AggregatedBucket[]> {
-    const perRows = await pg.unsafe(
+  const applyHourFilter = !(hourFrom === 0 && hourTo === 24);
+
+  console.log('[aggregateMeasurements] params:', {
+    sensorCount: sensorIds.length,
+    fromDate: fromDate.toISOString(),
+    toDate: toDate.toISOString(),
+    numTimeSteps,
+    hourFrom,
+    hourTo,
+    applyHourFilter,
+  });
+
+  const hourFilterClause = applyHourFilter
+    ? `AND extract(hour from measure.time) >= $5
+       AND extract(hour from measure.time) <  $6`
+    : '';
+
+  const params: (string[] | string | number)[] = [
+    sensorIds,
+    fromDate.toISOString(),
+    toDate.toISOString(),
+    numTimeSteps,
+  ];
+
+  if (applyHourFilter) {
+    params.push(hourFrom, hourTo);
+  }
+
+  const perRows = await pg.unsafe(
     `SELECT measure.sensor_id,
             width_bucket(
               extract(epoch from measure.time),
@@ -24,11 +52,13 @@ export async function aggregateMeasurements(
      FROM measurement measure
      WHERE measure.sensor_id = ANY($1::text[])
        AND measure.time >= $2 AND measure.time < $3
-       AND extract(hour from (measure.time AT TIME ZONE 'Europe/Berlin')) >= $5
-       AND extract(hour from (measure.time AT TIME ZONE 'Europe/Berlin')) <  $6
+       ${hourFilterClause}
      GROUP BY measure.sensor_id, bucket
      ORDER BY bucket, measure.sensor_id`,
-     [sensorIds, fromDate.toISOString(), toDate.toISOString(), numTimeSteps, hourFrom, hourTo],
-    )
-  return perRows as unknown as AggregatedBucket[]
+    params,
+  );
+
+  const result = perRows as unknown as AggregatedBucket[];
+  console.log('[aggregateMeasurements] sensors with data:', new Set(result.map(r => r.sensor_id)).size, '/', sensorIds.length);
+  return result;
 }

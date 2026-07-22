@@ -45,6 +45,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     const sensorMetadataMap = sensorFetchResult.sensorsMap;
     const activeSensorIds = sensorFetchResult.sensorIds;
 
+    console.log('[kriging] findMatchingSensors returned', activeSensorIds.length, 'sensor IDs for phenomenon:', validatedParameters.phenomenon);
+
     const aggregatedMeasurementRows = await aggregateMeasurements(
       activeSensorIds,
       validatedParameters.fromDate,
@@ -78,12 +80,15 @@ export async function loader({ request }: LoaderFunctionArgs) {
       logTransform: validatedParameters.logTransform,
     });
 
-    return Response.json({ 
-      code: 'success', 
-      data: { 
-        ...computedGridData, 
-        sensorCount: uniqueSensorCountWithData 
-      } 
+    const phenomenonUnit = Object.values(sensorMetadataMap)[0]?.unit ?? '';
+
+    return Response.json({
+      code: 'success',
+      data: {
+        ...computedGridData,
+        sensorCount: uniqueSensorCountWithData,
+        unit: phenomenonUnit,
+      }
     });
 
   } catch (globalLoaderError) {

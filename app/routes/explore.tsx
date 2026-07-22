@@ -162,6 +162,7 @@ interface IdwResult {
 	time_steps: string[]
 	confidenceLevel?: 'high' | 'medium' | 'low' | null
 	sensorCount?: number
+	unit?: string
 }
 
 
@@ -217,7 +218,7 @@ export default function Explore() {
 	const [isListening, setIsListening] = useState(false)
 
 	const [interpolationResult, setInterpolationResult] = useState<IdwResult | null>(null)
-	const [interpolationMeta, setInterpolationMeta] = useState<{ phenomenon: string; method: string } | null>(null)
+	const [interpolationMeta, setInterpolationMeta] = useState<{ phenomenon: string; method: string; unit: string } | null>(null)
 	const [interpolationLoading, setInterpolationLoading] = useState(false)
 	const [interpolationError, setInterpolationError] = useState<string | null>(null)
 	const [interpolationSensorCount, setInterpolationSensorCount] = useState<number | null>(null)
@@ -321,7 +322,7 @@ export default function Explore() {
 
 				const responseData = await apiResponse.json();
 				setInterpolationResult(responseData.data as IdwResult);
-				setInterpolationMeta({ phenomenon: params.phenomenon, method: params.method });
+				setInterpolationMeta({ phenomenon: params.phenomenon, method: params.method, unit: responseData.data.unit ?? '' });
 				setInterpolationSensorCount(responseData.data.sensorCount ?? null);
 
 				if (mapRef.current) {
@@ -730,7 +731,7 @@ export default function Explore() {
 										flexShrink: 0,
 									}}
 								/>
-								<span style={{ fontSize: 12 }}>{item.value} °C</span>
+								<span style={{ fontSize: 12 }}>{item.value} {interpolationMeta?.unit ?? ''}</span>
 							</div>
 						))}
 					</div>

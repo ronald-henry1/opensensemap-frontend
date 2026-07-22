@@ -46,6 +46,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     const sensorMetadataMap = sensorFetchResult.sensorsMap;
     const activeSensorIds = sensorFetchResult.sensorIds;
 
+    console.log('[idw] findMatchingSensors returned', activeSensorIds.length, 'sensor IDs for phenomenon:', validatedParameters.phenomenon);
+
     const aggregatedMeasurementRows = await aggregateMeasurements(
       activeSensorIds,
       validatedParameters.fromDate,
@@ -77,12 +79,15 @@ export async function loader({ request }: LoaderFunctionArgs) {
       numClass: validatedParameters.numClasses,
     });
 
-    return Response.json({ 
-      code: 'success', 
-      data: { 
-        ...computedGridData, 
-        sensorCount: uniqueSensorCountWithData 
-      } 
+    const phenomenonUnit = Object.values(sensorMetadataMap)[0]?.unit ?? '';
+
+    return Response.json({
+      code: 'success',
+      data: {
+        ...computedGridData,
+        sensorCount: uniqueSensorCountWithData,
+        unit: phenomenonUnit,
+      }
     });
 
   } catch (globalLoaderError) {
